@@ -1,0 +1,25 @@
+name: Verify session relink review
+on:
+  push:
+    branches: [verify/relink-25f06143]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 25f0614383c18a7d3fa7167bc2285ca903f27b0d
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: corepack enable && corepack pnpm install --frozen-lockfile
+      - run: npm run build
+      - run: npm run typecheck
+      - run: corepack pnpm exec vitest run src/services/sessionService.relink.test.ts src/services/worktreeSessionService.test.ts src/utils/runtimeStatus.test.ts
+        working-directory: packages/core
+      - run: corepack pnpm exec vitest run src/utils/session-relink.test.ts src/llm.test.tsx
+        working-directory: packages/cli

@@ -23,3 +23,67 @@ jobs:
         working-directory: packages/core
       - run: corepack pnpm exec vitest run src/utils/session-relink.test.ts src/llm.test.tsx
         working-directory: packages/cli
+      - name: Exercise qwen --resume with a real terminal
+        shell: python
+        run: |
+          import errno, json, os, pathlib, pty, select, signal, subprocess, tempfile, time, uuid
+          repo = pathlib.Path.cwd()
+          cli = repo / "packages/cli/dist/index.js"
+          storage = next((repo / "packages/core/dist").rglob("config/storage.js"))
+          service = next((repo / "packages/core/dist").rglob("services/sessionService.js"))
+          for corrupt in (False, True):
+              with tempfile.TemporaryDirectory() as tmp:
+                  root = pathlib.Path(tmp)
+                  old, new, runtime = [root / p for p in ("old", "moved", "runtime")]
+                  old.mkdir()
+                  env = dict(os.environ, QWEN_RUNTIME_DIR=str(runtime), TERM="xterm-256color", NO_COLOR="1")
+                  session = str(uuid.uuid4())
+                  def transcript(cwd):
+                      js = 'import {Storage} from ' + json.dumps(storage.as_uri()) + ';console.log(new Storage(process.argv[1]).getProjectDir())'
+                      directory = subprocess.check_output(["node","--input-type=module","-e",js,str(cwd)],env=env,text=True).strip()
+                      return pathlib.Path(directory) / "chats" / (session+".jsonl")
+                  source, target = transcript(old), transcript(new)
+                  source.parent.mkdir(parents=True, exist_ok=True)
+                  lines, parent = [], None
+                  for role in ("user","assistant"):
+                      uid = str(uuid.uuid4())
+                      lines.append(json.dumps(dict(sessionId=session,uuid=uid,parentUuid=parent,cwd=str(old),type=role,timestamp="2026-12-01T00:00:00Z",message=dict(role="user" if role=="user" else "model",parts=[dict(text="fixture-"+role)]))))
+                      parent = uid
+                  if corrupt: lines.insert(1,"{broken")
+                  original = ("\n".join(lines)+"\n").encode()
+                  source.write_bytes(original)
+                  old.rename(new)
+                  master, slave = pty.openpty()
+                  proc = subprocess.Popen(["node",str(cli),"--resume",session],cwd=new,stdin=slave,stdout=slave,stderr=slave,env=env,start_new_session=True)
+                  os.close(slave)
+                  output = b""
+                  confirmed = False
+                  try:
+                      deadline = time.monotonic()+60
+                      expected = b"incomplete or invalid" if corrupt else b"Reattached session "
+                      while expected not in output and time.monotonic()<deadline:
+                          if not select.select([master],[],[],1)[0]: continue
+                          try: data = os.read(master,65536)
+                          except OSError as e:
+                              if e.errno==errno.EIO: break
+                              raise
+                          if not data: break
+                          output += data
+                          if not corrupt and not confirmed and b"Reattach it to" in output:
+                              os.write(master,b"y\r")
+                              confirmed=True
+                      assert expected in output, repr(output[-2400:])
+                      if corrupt:
+                          assert proc.wait(timeout=10)==1 and source.read_bytes()==original and not target.exists()
+                      else:
+                          assert confirmed and target.is_file() and not source.exists()
+                          moved=[json.loads(line) for line in target.read_text().splitlines()]
+                          assert [m['message']['parts'][0]['text'] for m in moved[:2]]==['fixture-user','fixture-assistant']
+                          js='import {SessionService} from '+json.dumps(service.as_uri())+';if(!await new SessionService(process.argv[1]).loadSession(process.argv[2])) process.exit(1)'
+                          subprocess.run(["node","--input-type=module","-e",js,str(new),session],env=env,check=True)
+                      print("PASS", "corrupt source preserved" if corrupt else "confirmed and reloaded both turns")
+                  finally:
+                      try: os.killpg(proc.pid,signal.SIGKILL)
+                      except ProcessLookupError: pass
+                      proc.wait()
+                      os.close(master)
